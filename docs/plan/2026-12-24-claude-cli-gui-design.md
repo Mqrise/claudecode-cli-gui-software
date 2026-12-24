@@ -1,7 +1,7 @@
 # Claude Code GUI 设计文档
 
 - 日期：2026-12-24
-- 状态：已批准；待后续装好 claude CLI 后 spike 实测协议层
+- 状态：已批准；协议层已按 claude CLI 2.1.316 实测（见 [headless 协议 Spike 实测报告](../spike/2026-12-24-headless-protocol-spike.md)）
 
 ## 1. 意图与动机
 
@@ -24,7 +24,7 @@
 
 - G1：把 claude CLI 的对话流渲染成图形化聊天界面（消息、工具调用、diff 一目了然）。
 - G2：三栏布局——左：项目 + 会话；中：对话；右：文件树 + diff 查看（只读）。
-- G3：点按切换权限模式（default / plan / acceptEdits / bypassPermissions）。
+- G3：点按切换权限模式（manual / plan / acceptEdits / bypassPermissions）。
 - G4：会话自动保存、可恢复、可重命名（复用 claude 的会话恢复能力）。
 - G5：支持拖拽上传本地文件/图片作为对话上下文。
 - G6：中英文切换（默认中文）+ 主题切换。
@@ -86,6 +86,10 @@
 - 渲染进程：三栏 UI，通过 Electron IPC 与主进程通信。
 - 会话模型：`项目（工作目录） → 会话（claude session-id）`。主进程维护「项目 → 会话 → 子进程」映射。
 - 并发约束：同一工作目录同时只允许一个活跃会话（互斥锁），防止多个 claude 并发编辑同一目录互相覆盖。
+- 子进程启动方式（已实测）：一个会话对应一个常驻子进程，`claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio`；双向通过 stdin/stdout 的 NDJSON 通信。常驻不可用时降级为单次 `-p --resume <session-id>`。
+- 权限询问：必须带 `--permission-prompt-tool stdio`，CLI 才会把权限请求发到 stdout；不加则自动拒绝。要支持运行时切 `bypassPermissions`，启动时还需带 `--allow-dangerously-skip-permissions`。
+- 沙箱约束：claude 子进程需要对 `~/.claude` 有写权限（会话 transcript 落盘），任何目录隔离都需放行该目录。
+- 流式渲染（已实测）：启动加 `--include-partial-messages` 后，stream-json 会追加 `stream_event`（包装 Anthropic 原始流事件：`message_start` / `content_block_start` / `content_block_delta` / `content_block_stop` / `message_delta` / `message_stop`），可用于打字机式增量输出；完整 `assistant` 事件与 `result` 仍会随后发出，用于最终态对账。
 
 ### 5.3 三栏布局与交互
 
@@ -109,7 +113,7 @@
 | 编号 | 按钮 | 位置 |
 |---|---|---|
 | 1 | 文件上传（拖拽/选择文件、图片作上下文） | 输入框左下角 |
-| 2 | 权限模式切换（default / plan / acceptEdits / bypassPermissions） | 输入框左下角、上传按钮右侧 |
+| 2 | 权限模式切换（manual / plan / acceptEdits / bypassPermissions） | 输入框左下角、上传按钮右侧 |
 | 3 | 模型切换（当前对话随时手动切换模型） | 输入框右下角、发送按钮左侧 |
 | 4 | 发送 | 输入框右下角最右 |
 
@@ -120,32 +124,38 @@
 
 ### 5.4 权限模式与模型切换（工作模式）
 
-- 权限模式入口在**会话输入框底部左下角**（上图按钮 2），一键切换 claude 权限模式：default / plan / acceptEdits / bypassPermissions。
-- 映射到 claude 的 `--permission-mode` 参数（具体取值待 spike 与版本对齐）。
-- 切换生效时机由进程模型决定：若 claude 支持长驻会话则可运行时即时切换；否则切换需重启会话（会丢上下文），届时在 UI 提示用户。
+- 权限模式入口在**会话输入框底部左下角**（上图按钮 2），一键切换 claude 权限模式：manual / plan / acceptEdits / bypassPermissions。
+- 映射到 claude 的 `--permission-mode` 参数：`manual` 在 CLI 回显为 `default`，二者等价；实测 `manual`、`plan`、`acceptEdits`、`bypassPermissions` 均可作为启动参数。CLI 另支持 `auto`、`dontAsk`，UI 是否暴露后续定。
+- 运行时切换（已实测）：常驻会话中通过控制协议 `set_permission_mode` 即时生效，CLI 返回 `control_response` 并广播 `system/status`（含新 `permissionMode`），不重启进程、不丢上下文。切 `bypassPermissions` 要求启动时带 `--allow-dangerously-skip-permissions`，否则返回 `bypass_not_launched`，此时 UI 提示用户或改为重启会话。
+- plan 模式流程（已实测）：模型只读探索并把计划写到 `~/.claude/plans/<slug>.md`（自动放行），随后调用 `ExitPlanMode`；CLI 以 `can_use_tool` 询问（`input: {plan, planFilePath}`，`requires_user_interaction: true`，无 `permission_suggestions`）。允许后 CLI 自动切回 `default` 模式并广播 `system/status`（`permissionMode: "default"`），后续写操作仍按 `default` 走常规权限询问；拒绝（带 `message`）会把意见交给模型重新规划并可再次提交。GUI 需为 `ExitPlanMode` 单独渲染计划卡片（展示 `plan` 全文，批准 / 拒绝并填写意见），批准后按 `system/status` 同步本地模式状态为 `default`。
 
 - 模型切换：入口在**会话输入框底部右下角**（上图按钮 3，发送按钮左侧），在当前对话中随时手动切换模型，行为与 claude CLI 的 `/model` 命令、VS Code 插件一致（不中断当前会话）。
-- 模型来源：读取用户接入的国内 API 网关暴露的模型列表；具体「headless 模式下如何运行时切换模型」待 spike 验证（对应 CLI 的 `/model` 命令在 stream-json 协议下的触发方式）。
+- 运行时切换（已实测）：常驻会话中通过控制协议 `set_model` 生效，响应返回解析后的真实模型 id（如别名 `fable` → `deepseek-v4-pro[1m]`），下一轮 `init.model`、assistant `message.model` 与 `result.modelUsage` 同步更新；非法模型返回 `error_code: check_rejected` 且模型不变，错误文本可直接展示。`/model <name>` 斜杠命令同样可用。
+- 模型来源：优先请求网关 `/v1/models`；本环境 DeepSeek 网关该接口 404，实测需回退为读取用户 `settings.json` 的 `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_*` 映射 → 再回退本地手输。CLI 自带别名列表（`sonnet`/`opus`/`haiku`/`fable` 等）不等于真实模型清单，仅可作展示参考。
 
 ### 5.5 会话管理
 
 - 会话自动保存：本地持久化会话元数据（项目路径、session-id、标题、创建/更新时间）。
-- 可恢复：复用 claude 会话恢复能力（`--resume <session-id>` / `--session-id`，具体待 spike）。
+- 可恢复（已实测）：`--resume <session-id>` 恢复指定会话（返回同一 session_id）；`--continue` 续当前目录最近会话；`--session-id <uuid>` 新建时指定会话 id；`--resume <id> --fork-session` 保留历史并派生新会话。`--resume` 不存在的 id 时进程 exit 1，stderr 输出 `No conversation found with session ID: ...`，UI 据此提示。
 - 可重命名：用户手动改会话标题。
 - 会话范围：默认只管理本软件创建的会话；另提供「导入终端会话」能力（读取 claude 自身的会话存储，作为可选功能）。
-- 存储位置：Electron `userData` 目录下本地文件（JSON 或 SQLite，构建者定）。
+- 存储位置：Electron `userData` 目录下本地文件（JSON 或 SQLite，构建者定）。claude 自身 transcript 位于 `~/.claude/projects/<cwd 转义>/<session-id>.jsonl`，含大量内部记录（`api-request-blob` 等），导入终端会话时只解析 `user` / `assistant` 记录。
 
 ### 5.6 上传（文件/图片作上下文）
 
 - 支持拖拽本地文件 / 图片进对话区，作为上下文（`@引用` / 图片理解）。
-- 多模型视觉能力自适应：用户可能接入多个国内模型，部分支持图片、部分仅文本。图片理解仅对「支持视觉的当前模型」启用；不支持时降级为「文本文件引用」并在 UI 提示。
-- 具体「如何把文件/图片传给 claude headless 模式」待 spike 验证（候选：`--image`、在 prompt 中引路径、或协议内文件引用）。
+- 多模型视觉能力自适应：用户可能接入多个国内模型，部分支持图片、部分仅文本。图片理解仅对「支持视觉的当前模型」启用；不支持时降级为「文本文件引用」并在 UI 提示。实测本环境 deepseek-flash 支持读图（base64 block 与 `@图片路径` 均正确理解），仍按 `result.is_error` 做降级。
+- 传入方式（已实测）：
+  - 文本文件：在 user 文本中拼 `@绝对路径`，CLI 会在发模型前展开文件内容（禁用工具也生效）；文件不存在时不报错、保持字面量，因此 GUI 需自行校验存在性。
+  - 图片：把图片读为 base64，作为 stream-json user 消息的 `image` content block 与文本一起发送（最可控）；`@绝对路径.png` 也可被 CLI 识别为图片附件。
+  - `--file file_id:path` 是云端会话资源下载参数（需 `CLAUDE_CODE_SESSION_ACCESS_TOKEN`），与本地文件上传无关，不使用。
 
 ### 5.7 ask 权限呈现
 
 - 权限请求内嵌在对话流的工具调用卡片上，提供「允许 / 拒绝 / 总是允许」按钮。
-- 对应 stream-json 中的权限请求事件，回包方式待 spike 验证。
-- 「总是允许」的持久化：允许规则由本软件本地存储，通过事件回包 / 参数传给 claude，不写 claude 自身配置（守住 C5 红线）。
+- 协议（已实测）：启动带 `--permission-prompt-tool stdio` 后，需要授权的工具调用会输出 `control_request`（`request.subtype: can_use_tool`，含 `request_id`、`tool_name`、`input`、`description`、`permission_suggestions`、`tool_use_id`）并阻塞等待；宿主通过 stdin 回 `control_response`：允许 `{"behavior":"allow","updatedInput":{...}}`，拒绝 `{"behavior":"deny","message":"..."}`。拒绝后 `result.permission_denials` 会列出被拒工具。
+- 「总是允许」的持久化（已实测可行方案）：`permission_suggestions` 含 `addRules`（如 `Bash(touch xxx)`，粒度为整条命令）、`setMode`、`addDirectories`。应用把规则本地存储（按工作目录项目级），不写 claude 自身配置；下次启动通过 `--allowedTools` 注入应用自管规则（实测生效）；会话内也可回传 `updatedPermissions`（`destination: "session"`）只对本会话生效。界面按钮语义：允许=allow（不回传规则）、总是允许=存入应用规则表并回传 session 级 updatedPermissions、拒绝=deny。
+- MCP 工具的权限询问（已实测）：`can_use_tool` 的 `tool_name` 形如 `mcp__<server>__<tool>`，额外带 `mcp_server`、`server_policy_ask_only: true`，`permission_suggestions` 为 `addRules`（toolName 级）；其 `tool_result.content` 为 block 数组，渲染层需同时兼容字符串与数组。
 
 ### 5.8 国际化与主题
 
@@ -156,9 +166,9 @@
 
 claude 的原功能在 GUI 里分三类映射，把握程度不同（最终以 spike 实测坐实）：
 
-- 第一类｜agent 运行时能力——天然一致（把握高）：skills、MCP 工具、plugin、hook、子代理、权限模式。这些是 claude 引擎的能力（配置 + 模型驱动），GUI 用 headless 模式正常 spawn claude、原样透传其配置、不拦截工具调用，行为即与原 CLI 一致。
+- 第一类｜agent 运行时能力——已实测透传成立：skills、MCP 工具、plugin、hook、子代理、权限模式。这些是 claude 引擎的能力（配置 + 模型驱动），GUI 用 headless 模式正常 spawn claude、原样透传其配置、不拦截工具调用，行为即与原 CLI 一致。实测补充：MCP server 在 `init.mcp_servers` 显示 `connected`，MCP 工具为延迟工具（模型先 `ToolSearch` 加载 schema，`tool_result` 为 block 数组），调用前走 `can_use_tool`（带 `mcp_server` 信息）；项目 `.claude/settings.json` 的 hook 在 `-p` 下正常触发，加 `--include-hook-events` 后输出 `system/hook_started` / `system/hook_response`；项目 `.claude/skills/*` 出现在 `init.skills` 与 `init.slash_commands`，`/skill-name` 可触发。子代理（Agent/Task）与 plugin 具体命令未专项补测。
 - 第二类｜输入语法——底层一致、GUI 补选择 UI：`@ 文件引用`（claude 原生解析 @ 语法；GUI 做文件选择器 + 路径补全 + 拖拽，最终仍以 `@path` / 附件交给 claude）、自定义 slash 命令（透传 + GUI 提供入口）。
-- 第三类｜系统 slash 命令——风险最高，逐个验证 + 等价控件：`/model`、`/compact`、`/clear`、`/permissions`、`/vim` 等 TUI 命令，headless 下触发方式各异；部分用 GUI 等价控件替代（`/clear`→清空按钮、`/permissions`→权限模式下拉），部分（`/model`、`/compact`）需 spike 确认协议。
+- 第三类｜系统 slash 命令——已实测可在 headless 下作为普通 user 文本直接发送并产生 `result` 收尾：`/model`（返回当前模型与别名列表，无 API 调用；`/model <name>` 可切换）、`/compact`（`system/status(compacting)` → `system/compact_boundary`，可用）、`/clear`（触发 `conversation_reset` + 新 `init`，可用）、`/context`（返回用量表，可用）；`/permissions` 返回 `isn't available in this environment.`，需 GUI 等价控件（权限模式下拉）。自定义命令 `.claude/commands/<name>.md` 可透传（`$ARGUMENTS` 替换、出现在 `init.slash_commands`）。`/vim` 未测，按不可用处理。
 
 结论：VS Code 插件能一致，是因为它踩平了同一套 headless 协议；本项目要踩同样的路，第二、三类的 UI/协议需自研，这正是第 7 节 spike 清单作为首要前置的原因。
 
@@ -170,18 +180,20 @@ claude 的原功能在 GUI 里分三类映射，把握程度不同（最终以 s
 - diff 数据来源细节：优先从 stream-json 的工具调用信息（Edit/Write 的 before/after）+ 文件当前内容渲染；若项目是 git 仓库，可补充 `git diff` 视图。
 - 具体错误处理、日志、性能优化（大目录懒加载等）。
 
-## 7. 待 spike 验证清单（关键前置）
+## 7. Spike 验证结果（已完成，2026-12-24，claude CLI 2.1.316）
 
-本机当前未安装 claude CLI，以下协议细节需在安装后实测确认，可能影响实现细节但不改整体方向：
+详细抓包与逐项结论见 [headless 协议 Spike 实测报告](../spike/2026-12-24-headless-protocol-spike.md)。要点：
 
-1. 【首要】headless 模式的进程模型，决定连续对话的实现方式：
-   - 优先形态：一个会话 = 一个长驻子进程，走 `--input-format stream-json` + `--output-format stream-json` 双向流，用户输入与权限回答都实时推送。
-   - 降级形态：若长驻不可行，则每条消息用一次 `-p` 调用 + `--resume` 拼历史。后果：权限「总是允许」必须本地持久化，冷启动稍慢，但上下文仍由 claude 会话保留。
-   - 由 spike 结果决定取哪种；两者都满足本设计的交互目标。
-2. `stream-json` 输出的事件结构（消息 / 工具调用 / 权限请求 / 结果）。
-3. 是否需要 `--input-format stream-json` 做双向（用户中途输入、权限回答）。
-4. 会话恢复的准确用法（`--resume` / `--session-id` / `--continue`）。
-5. 权限模式的准确取值与传参，以及是否能运行时切换。
-6. 图片 / 文件作为上下文的传入方式。
-7. 模型的运行时切换（对应 CLI 的 `/model` 命令在 headless / stream-json 下如何触发、模型列表如何获取）。
-8. `@` 文件引用的解析方式、自定义/系统 slash 命令在 stream-json 下如何触发。
+1. 进程模型：首选形态（一会话一常驻子进程，`-p --input-format stream-json --output-format stream-json --verbose`）实测成立；降级形态（单条 `-p --resume`）也可用。`system/init` 每轮重发，不是新会话。
+2. `stream-json` 输出事件结构：已抓全（`system/init`、`system/thinking_tokens`、`system/status`、`system/permission_denied`、`system/compact_boundary`、`system/commands_changed`、`assistant`、`user`、`control_request`/`control_response`、`conversation_reset`、`result`）；`thinking_tokens` 需过滤，`assistant` 按 content block 拆分、需按 `message.id` 合并。
+3. 双向输入：需要 `--input-format stream-json`；最小输入 `{"type":"user","message":{"role":"user","content":"..."}}`；`--replay-user-messages` 可选回显输入（`isReplay:true`）。
+4. 会话恢复：`--resume` / `--session-id` / `--continue` / `--resume --fork-session` 全部有效；未知 id 时 exit 1 且 stderr 输出 `No conversation found with session ID: ...`。
+5. 权限模式：`manual`（回显 `default`）/ `plan` / `acceptEdits` / `bypassPermissions` 均可用（另有 `auto` / `dontAsk`）；运行时用 `set_permission_mode` 切换并广播 `system/status`；切 bypass 需启动带 `--allow-dangerously-skip-permissions`；权限询问必须带 `--permission-prompt-tool stdio`，否则自动拒绝。
+6. 图片/文件：文本文件用 `@路径`（CLI 展开内容），图片用 base64 `image` content block 或 `@图片路径`，均实测可用（本环境模型支持读图）；`--file` 是云端资源，不用于本地上传。
+7. 模型切换与列表：运行时用 `set_model`（返回解析后的模型 id，非法模型返回 `check_rejected`）；`/model` 斜杠命令也可用；本环境网关 `/v1/models` 404，需配置回退。
+8. `@` 引用与 slash 命令：自定义 `.claude/commands/*.md` 命令可用；`/model`、`/compact`、`/clear`、`/context` 可用，`/permissions` 返回环境不支持（需 GUI 等价控件）。
+9. plan 模式：`ExitPlanMode` 通过 `can_use_tool` 询问（`plan` 全文 + `planFilePath`，`requires_user_interaction: true`）；批准后 CLI 自动切回 `default` 并广播 `system/status`，后续写操作再走常规权限询问；拒绝（带 `message`）会交给模型重新规划并可再次提交。
+10. MCP / hook / skill：MCP 工具、项目 hook、项目 skill 均实测可加载并触发；MCP 工具为延迟工具（先 `ToolSearch` 加载 schema），调用走 `can_use_tool`（带 `mcp_server`）；hook 事件仅在 `--include-hook-events` 时进入输出流（`system/hook_started` / `system/hook_response`）。
+11. `--include-partial-messages`：追加 `stream_event`（Anthropic 原始流事件：`message_start` / `content_block_start` / `content_block_delta` / `content_block_stop` / `message_delta` / `message_stop`），可拼接出最终文本；完整 `assistant` 事件与 `result` 仍会发出，可用于最终态对账。
+
+未覆盖（后续需要时补测）：`updatedInput` 改写是否被采用、`--permission-prompts none` / `auto` / `dontAsk` 差异、`--include-partial-messages` 下 `tool_use` 的 `input_json_delta`、子代理（Agent/Task）与 plugin 具体命令触发。
