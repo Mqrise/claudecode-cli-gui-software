@@ -14,6 +14,7 @@
 
 - 需求设计已收敛确认：[docs/plan/2026-12-24-claude-cli-gui-design.md](docs/plan/2026-12-24-claude-cli-gui-design.md)
 - headless 协议实测（claude CLI 2.1.316）及 7.1 补测已完成：[docs/spike/2026-12-24-headless-protocol-spike.md](docs/spike/2026-12-24-headless-protocol-spike.md)
+- 纯前端原型已完成并选定视觉方向：**C · 苔藓笔记（Field Notes）**（A / B 已删除），见 [ADR-0006](docs/adr/0006-visual-direction-field-notes.md) 与 [原型入口](prototype/claude-gui-prototype.html)
 
 ## 规划的技术栈
 
@@ -26,10 +27,10 @@
 ## 规划的核心能力
 
 - 三栏布局：项目 / 会话列表、对话与工具调用卡片、只读文件树与 diff
-- 六档权限模式切换（manual / plan / acceptEdits / auto / dontAsk / bypassPermissions），支持运行时切换
+- 四档权限模式切换（Manual / Accept edits / Plan / Auto，与 VS Code 插件一致），支持运行时切换
 - 会话自动保存、恢复、重命名；项目由用户手动「打开文件夹」添加
 - 拖拽 / 选择上传文件与图片作为上下文
-- 当前对话内随时切换模型
+- 当前对话内随时切换模型（菜单选项来自 claude 自身模型列表，与 VS Code 插件一致）
 - 回合进行中继续提交消息（排队、立即发送、撤回编辑）与停止当前回合
 - `AskUserQuestion` 交互式提问卡片
 - 中英文切换（默认中文）与主题切换

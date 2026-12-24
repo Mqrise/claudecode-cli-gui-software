@@ -23,7 +23,7 @@ _Avoid_：待办消息、草稿、暂存消息
 ## 权限与交互
 
 **权限模式**：
-**会话**当前的授权策略档位，共六档：manual（回显为 default）、plan、acceptEdits、auto、dontAsk、bypassPermissions。
+**会话**当前的授权策略档位。界面提供四档，与 VS Code 插件 / claude CLI 交互切换一致：Manual（manual，回显 default）、Accept edits（acceptEdits）、Plan（plan）、Auto（auto）。CLI 协议另接受 `dontAsk`、`bypassPermissions`，本软件不暴露。
 _Avoid_：安全模式、审批模式、权限等级
 
 **权限询问**：

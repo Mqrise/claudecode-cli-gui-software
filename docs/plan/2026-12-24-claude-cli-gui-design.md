@@ -24,7 +24,7 @@
 
 - G1：把 claude CLI 的对话流渲染成图形化聊天界面（消息、工具调用、diff 一目了然）。
 - G2：三栏布局——左：项目 + 会话；中：对话；右：文件树 + diff 查看（只读）。
-- G3：点按切换权限模式，暴露与 claude CLI / VS Code 插件一致的六档：manual / default、plan、acceptEdits、auto、dontAsk、bypassPermissions。
+- G3：点按切换权限模式，暴露与 claude CLI / VS Code 插件一致的四档：Manual（manual/default）、Accept edits（acceptEdits）、Plan（plan）、Auto（auto）；不暴露 dontAsk、bypassPermissions。
 - G4：会话自动保存、可恢复、可重命名（复用 claude 的会话恢复能力）。
 - G5：支持拖拽上传本地文件/图片作为对话上下文。
 - G6：中英文切换（默认中文）+ 主题切换。
@@ -90,8 +90,8 @@
 - 渲染进程：三栏 UI，通过 Electron IPC 与主进程通信。
 - 会话模型：`项目（工作目录） → 会话（claude session-id）`。主进程维护「项目 → 会话 → 子进程」映射。
 - 并发约束与进程生命周期（已定）：同一工作目录同时只允许一个活跃会话进程（互斥锁），防止多个 claude 并发编辑同一目录互相覆盖；同项目切到其他会话时，旧进程关闭 stdin 优雅退出（超时 1–3s 后 kill），切回时以 `--resume <sid>` 重新拉起；不同项目允许各有一个活跃常驻进程并行。
-- 子进程启动方式（已实测）：一个会话对应一个常驻子进程，双向通过 stdin/stdout 的 NDJSON 通信。固定启动参数：`-p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio --allow-dangerously-skip-permissions --include-partial-messages`；恢复历史会话加 `--resume <sid>`，新建会话加 `--session-id <uuid>`。常驻不可用时降级为单次 `-p --resume <session-id>`。
-- 权限询问：必须带 `--permission-prompt-tool stdio`，CLI 才会把权限请求发到 stdout；不加则自动拒绝。`--allow-dangerously-skip-permissions` 只解锁运行时切 `bypassPermissions`（不带则返回 `bypass_not_launched`），本身不跳过权限；初始模式仍为 manual，只有用户显式切换才进入 bypass。
+- 子进程启动方式（已实测）：一个会话对应一个常驻子进程，双向通过 stdin/stdout 的 NDJSON 通信。固定启动参数：`-p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio --include-partial-messages`（不传 `--allow-dangerously-skip-permissions`，因为 GUI 不暴露 `bypassPermissions`）；恢复历史会话加 `--resume <sid>`，新建会话加 `--session-id <uuid>`。常驻不可用时降级为单次 `-p --resume <session-id>`。
+- 权限询问：必须带 `--permission-prompt-tool stdio`，CLI 才会把权限请求发到 stdout；不加则自动拒绝。GUI 的权限模式切换只覆盖 Manual / Accept edits / Plan / Auto 四档（与 VS Code 插件一致）；`dontAsk` / `bypassPermissions` 虽为 CLI 支持的参数值，但不在 GUI 暴露，需要时由用户走 CLI 自身 / 原始终端。
 - 懒启动（已定）：新建会话只写本地元数据，首次发送消息才 `spawn --session-id <uuid>`；应用重启或切换会话不自动拉起进程，点开 / 发送时才 `--resume <sid>` 启动。
 - claude 探测（已定）：按 PATH → 常见安装目录 → 设置页手动指定的顺序定位可执行文件；探测失败显示引导页。
 - 沙箱约束：claude 子进程需要对 `~/.claude` 有写权限（会话 transcript 落盘），任何目录隔离都需放行该目录。
@@ -119,7 +119,7 @@
 | 编号 | 按钮 | 位置 |
 |---|---|---|
 | 1 | 文件上传（拖拽/选择文件、图片作上下文） | 输入框左下角 |
-| 2 | 权限模式切换（manual / plan / acceptEdits / auto / dontAsk / bypassPermissions） | 输入框左下角、上传按钮右侧 |
+| 2 | 权限模式切换（Manual / Accept edits / Plan / Auto） | 输入框左下角、上传按钮右侧 |
 | 3 | 模型切换（当前对话随时手动切换模型） | 输入框右下角、发送按钮左侧 |
 | 4 | 发送（回合进行中切换为「停止」） | 输入框右下角最右 |
 
@@ -130,14 +130,15 @@
 
 ### 5.4 权限模式与模型切换（工作模式）
 
-- 权限模式入口在**会话输入框底部左下角**（上图按钮 2），一键切换 claude 权限模式；暴露与 claude CLI / VS Code 插件一致的全部六档：manual（回显 default）/ plan / acceptEdits / auto / dontAsk / bypassPermissions，界面文案沿用其语义（Manual、Accept edits、Plan、Auto、Don't ask、Bypass permissions）。
-- 映射到 claude 的 `--permission-mode` 参数：`manual` 在 CLI 回显为 `default`，二者等价，内部按回显归一化；六档均可作为启动参数（`auto` / `dontAsk` 原生行为已实测：`auto` 低风险动作直接放行、`dontAsk` 直接拒绝并发 `system/permission_denied`，见 Spike 报告 5.1）。
-- 运行时切换（已实测）：常驻会话中通过控制协议 `set_permission_mode` 即时生效，CLI 返回 `control_response` 并广播 `system/status`（含新 `permissionMode`），不重启进程、不丢上下文。切 `bypassPermissions` 要求的 `--allow-dangerously-skip-permissions` 由启动参数固定携带（见 5.2），因此无需重启会话。
+- 权限模式入口在**会话输入框底部左下角**（上图按钮 2），一键切换 claude 权限模式；暴露与 VS Code 插件面板 / CLI 交互切换一致的**四档**，顺序为 Manual → Accept edits → Plan → Auto（参数 `manual`（回显 `default`）/ `acceptEdits` / `plan` / `auto`），界面文案沿用其语义。
+- 不暴露 `dontAsk` 与 `bypassPermissions`：两者是 CLI `--permission-mode` / `set_permission_mode` 仍接受的协议取值（`auto` / `dontAsk` 行为已在 Spike 5.1 实测），但 VS Code 插件模式面板只显示上述四项；按薄代理原则，GUI 与插件保持一致，需要这两档时由用户在 CLI 自身 / 原始终端中使用。
+- 映射到 claude 的 `--permission-mode` 参数：`manual` 在 CLI 回显为 `default`，二者等价，内部按回显归一化；四档均可作为启动参数并已在 Spike 中实测。
+- 运行时切换（已实测）：常驻会话中通过控制协议 `set_permission_mode` 即时生效，CLI 返回 `control_response` 并广播 `system/status`（含新 `permissionMode`），不重启进程、不丢上下文；四档之间无需重启会话，也不依赖 `--allow-dangerously-skip-permissions`。
 - plan 模式流程（已实测）：模型只读探索并把计划写到 `~/.claude/plans/<slug>.md`（自动放行），随后调用 `ExitPlanMode`；CLI 以 `can_use_tool` 询问（`input: {plan, planFilePath}`，`requires_user_interaction: true`，无 `permission_suggestions`）。允许后 CLI 自动切回 `default` 模式并广播 `system/status`（`permissionMode: "default"`），后续写操作仍按 `default` 走常规权限询问；拒绝（带 `message`）会把意见交给模型重新规划并可再次提交。GUI 需为 `ExitPlanMode` 单独渲染计划卡片（展示 `plan` 全文，批准 / 拒绝并填写意见），批准后按 `system/status` 同步本地模式状态为 `default`。
 
-- 模型切换：入口在**会话输入框底部右下角**（上图按钮 3，发送按钮左侧），在当前对话中随时手动切换模型，行为与 claude CLI 的 `/model` 命令、VS Code 插件一致（不中断当前会话）。
-- 运行时切换（已实测）：常驻会话中通过控制协议 `set_model` 生效，响应返回解析后的真实模型 id（如别名 `fable` → `deepseek-v4-pro[1m]`），下一轮 `init.model`、assistant `message.model` 与 `result.modelUsage` 同步更新；非法模型返回 `error_code: check_rejected` 且模型不变，错误文本可直接展示。`/model <name>` 斜杠命令同样可用。
-- 模型来源（已定）：v1 不请求网关 `/v1/models`（避免 GUI 接触 API token；本环境 DeepSeek 网关该接口实测 404），直接从 `~/.claude/settings.json` 的 env 读取 `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_*` 映射生成候选，并允许手输模型名 / 别名。启动不传 `--model`，沿用用户 settings 默认模型；切换用 `set_model`，以响应中解析出的真实模型 id 回填展示。CLI 自带别名列表（`sonnet`/`opus`/`haiku`/`fable` 等）不等于真实模型清单，仅可作展示参考。
+- 模型切换：入口在**会话输入框底部右下角**（上图按钮 3，发送按钮左侧），交互与 VS Code 插件模型选择器一致——点击显示当前模型名称的 pill 打开弹出菜单，选项来自 claude CLI 自身的模型列表（`initialize` 响应的 `models` / `unavailable_models`）；每项展示 `displayName` + `description`，当前项打勾，不可用模型置灰并上锁；点击即切换（不中断当前会话），不提供手输输入框。菜单视觉沿用插件弹出列表（label + description + 勾选）；Effort / Ultracode 属插件的额外能力，本设计未纳入。
+- 运行时切换（已实测）：常驻会话中通过控制协议 `set_model` 生效（值取所选模型的 `value`，如 `default` / `opus` / `fable` / `sonnet` / `haiku`），响应返回解析后的真实模型 id（如别名 `fable` → `deepseek-v4-pro[1m]`），下一轮 `init.model`、assistant `message.model` 与 `result.modelUsage` 同步更新；非法模型返回 `error_code: check_rejected` 且模型不变，错误文本可直接展示。`/model <name>` 斜杠命令同样可用。
+- 模型来源（2026-12-25 修正）：与 VS Code 插件同源——会话建立后通过控制请求 `control_request {subtype:"initialize"}` 获取 `models`（每项含 `value` / `resolvedModel` / `displayName` / `description` 等）与 `unavailable_models`；不再读 `~/.claude/settings.json` 的 `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_*` 映射、不调网关 `/v1/models`、不提供手输模型名输入框。当前模型 pill 显示对应 `displayName`（claude 报告未列出时显示“其他模型 / Other model”），切换时以选项的 `value` 调用 `set_model`，并以响应中解析出的真实模型 id 回填展示。本机 2.1.316 实测 `initialize` 返回 5 个模型选项（`default` / `opus` / `fable` / `sonnet` / `haiku`，映射到 `deepseek-flash[1m]`、`deepseek-v4-pro[1m]` 等）；`system/init` 不含 `models` 字段，必须用 `initialize` 控制请求获取。
 
 ### 5.5 会话管理
 
@@ -216,7 +217,7 @@ claude 的原功能在 GUI 里分三类映射，把握程度不同（最终以 s
 2. `stream-json` 输出事件结构：已抓全（`system/init`、`system/thinking_tokens`、`system/status`、`system/permission_denied`、`system/compact_boundary`、`system/commands_changed`、`assistant`、`user`、`control_request`/`control_response`、`conversation_reset`、`result`）；`thinking_tokens` 需过滤，`assistant` 按 content block 拆分、需按 `message.id` 合并。（7.1 补测新增观察到 `command_lifecycle`、`system/task_started` / `task_notification`、`system/background_tasks_changed`、`system/informational`。）
 3. 双向输入：需要 `--input-format stream-json`；最小输入 `{"type":"user","message":{"role":"user","content":"..."}}`；带顶层 `uuid` 的用户消息产生 `command_lifecycle` 并支持排队控制；`--replay-user-messages` 可选回显输入（`isReplay:true`）。
 4. 会话恢复：`--resume` / `--session-id` / `--continue` / `--resume --fork-session` 全部有效；未知 id 时 exit 1 且 stderr 输出 `No conversation found with session ID: ...`。
-5. 权限模式：`manual`（回显 `default`）/ `plan` / `acceptEdits` / `bypassPermissions` 均可用（另有 `auto` / `dontAsk`）；运行时用 `set_permission_mode` 切换并广播 `system/status`；切 bypass 需启动带 `--allow-dangerously-skip-permissions`；权限询问必须带 `--permission-prompt-tool stdio`，否则自动拒绝。
+5. 权限模式：`manual`（回显 `default`）/ `plan` / `acceptEdits` / `auto` / `dontAsk` / `bypassPermissions` 协议均可用；运行时用 `set_permission_mode` 切换并广播 `system/status`；切 bypass 需启动带 `--allow-dangerously-skip-permissions`。**GUI 切换器只暴露 Manual / Accept edits / Plan / Auto 四档（与 VS Code 插件面板一致，见 5.4）**；权限询问必须带 `--permission-prompt-tool stdio`，否则自动拒绝。
 6. 图片/文件：文本文件用 `@路径`（CLI 展开内容），图片用 base64 `image` content block 或 `@图片路径`，均实测可用（本环境模型支持读图）；`--file` 是云端资源，不用于本地上传。
 7. 模型切换与列表：运行时用 `set_model`（返回解析后的模型 id，非法模型返回 `check_rejected`）；`/model` 斜杠命令也可用；本环境网关 `/v1/models` 404，需配置回退。
 8. `@` 引用与 slash 命令：自定义 `.claude/commands/*.md` 命令可用；`/model`、`/compact`、`/clear`、`/context` 可用，`/permissions` 返回环境不支持（由 GUI 等价入口承接：权限模式下拉 + 应用自管规则列表，规则仍由 CLI 生效）。
@@ -226,7 +227,7 @@ claude 的原功能在 GUI 里分三类映射，把握程度不同（最终以 s
 
 ### 7.1 开工前必测项（已于 2026-12-24 完成，详见 Spike 报告第 5 节）
 
-1. ✅ `auto` / `dontAsk` 权限模式行为：`auto` 低风险动作直接放行（无 `can_use_tool`）；`dontAsk` 直接拒绝并发 `system/permission_denied`；运行时切换均生效。
+1. ✅ `auto` / `dontAsk` 权限模式行为（协议层）：`auto` 低风险动作直接放行（无 `can_use_tool`）；`dontAsk` 直接拒绝并发 `system/permission_denied`；运行时切换均生效。其中只有 `auto` 进入 GUI 切换器，`dontAsk` 不暴露（见 5.4）。
 2. ✅ `interrupt`：停止（`still_queued` 保留队列）、`send_now` + `message_uuid`、`cancel_queued`、单条撤回 `cancel_async_message` 均可用；2.1.316 无 `update_queued_message`。
 3. ✅ headless 回合中写 stdin 入队：`uuid` 在顶层；带 `uuid` 发 `command_lifecycle`；中途吸收进当前回合（单 `result`）。
 4. ✅ `AskUserQuestion`：走 `can_use_tool`（`requires_user_interaction:true`），`updatedInput.answers` 传答案（多选逗号分隔）。
@@ -239,19 +240,19 @@ claude 的原功能在 GUI 里分三类映射，把握程度不同（最终以 s
 
 | 编号 | 议题 | 结论 |
 |---|---|---|
-| Q1 | 权限模式暴露范围 | 六档全部暴露（含 auto / dontAsk），与 CLI / VS Code 插件一致 |
-| Q2 | bypass 启动参数 | 启动固定带 `--allow-dangerously-skip-permissions`，初始模式仍 manual |
+| Q1 | 权限模式暴露范围 | **修正（2026-12-25）**：与 VS Code 插件模式面板一致，只暴露 Manual / Accept edits / Plan / Auto 四档；`dontAsk`、`bypassPermissions` 不暴露（协议仍支持） |
+| Q2 | bypass 启动参数 | **修正（2026-12-25）**：不暴露 bypass 模式，启动不再携带 `--allow-dangerously-skip-permissions` |
 | Q3 | 同 cwd 互斥与进程生命周期 | 同 cwd 单活跃进程，切走优雅退出、切回 `--resume`；跨项目可并行 |
 | Q4 | 会话创建与懒启动 | GUI 生成 UUID；首条消息才 spawn；空会话丢弃；默认标题取首条消息前 30 字 |
 | Q5 | 回合进行中再次发送 | 排队（与 CLI / VS Code 插件一致） |
 | Q6 | 项目列表来源 | 用户手动「打开文件夹」添加，不自动扫描 `~/.claude/projects` |
 | Q7 | 导入终端会话 | 推迟到 v1.1 |
 | Q8 | 规则管理 | 项目设置内最小管理 UI（列出 + 删除，下次启动生效） |
-| Q9 | 模型列表来源 | 不调 `/v1/models`；读 `~/.claude/settings.json` env 映射 + 手输 |
+| Q9 | 模型列表来源 | **修正（2026-12-25）**：不调 `/v1/models`、不读 settings env 映射、不设手输框；改用 CLI `initialize` 控制请求返回的 `models` / `unavailable_models`，模型菜单按 VS Code 插件样式（displayName + description + 勾选 / 锁定） |
 | Q10 | 右栏 diff 来源 | git 仓库 `git diff` 为主，非 git 降级工具调用记录 |
 | Q11 | 原始终端形态 | v1 内嵌 xterm.js + node-pty 独立标签页 |
 | Q12 / Q15 | 排队归属与立即发送 | 薄代理：排队由 CLI 内部机制处理，GUI 只展示与转发，不重造队列 |
 | Q13 | 停止当前回合 | v1 提供停止按钮，走 `interrupt` 控制请求 |
-| Q14 | auto / dontAsk 补测 | 两者在原 CLI 与 VS Code 插件均存在；纳入 UI 并在开工前实测 |
+| Q14 | auto / dontAsk 补测 | 协议行为已实测；`auto` 纳入 UI，`dontAsk` 不作为 GUI 选项（实际 VS Code 插件模式面板只列四项） |
 | Q16 | AskUserQuestion | 列入补测；v1 渲染问答卡片，不得静默放行 / 拒绝 |
 | 约定 | claude 探测与存储 | PATH → 常见安装目录 → 设置页手动指定；元数据 / 规则存 userData 下 JSON |

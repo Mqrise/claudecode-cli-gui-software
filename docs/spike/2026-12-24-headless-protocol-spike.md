@@ -7,7 +7,7 @@
 - 实测方法：直接 `spawn` 安装目录下的 `claude.exe`，通过 stdin/stdout 跑 `-p --output-format stream-json --verbose`；交互场景再加 `--input-format stream-json`
 - 原始抓包与脚本：临时目录 `%TEMP%\cc-spike\out\*.stdout.jsonl`（不入仓，验证后已清理）
 
-> 结论先行：设计文档的「方案 C（无头结构化为主 + 原始终端逃生舱）」整体成立，第 7 节的 8 项全部实测通过；另补测了 plan 模式流程、MCP / hook / skill 透传与 `--include-partial-messages`，均通过。同日完成设计 7.1 的四项补测（`auto` / `dontAsk`、`interrupt` 与排队控制、headless 回合中入队、`AskUserQuestion`），全部成立，细节见第 5 节；2.1.316 没有 `update_queued_message` 控制请求。首轮有 4 处与设计文档假设不一致、需实现时修正（第 3 节），补测另新增 8 条约束（第 5.5 节）。
+> 结论先行：设计文档的「方案 C（无头结构化为主 + 原始终端逃生舱）」整体成立，第 7 节的 8 项全部实测通过；另补测了 plan 模式流程、MCP / hook / skill 透传与 `--include-partial-messages`，均通过。同日完成设计 7.1 的四项补测（`auto` / `dontAsk`、`interrupt` 与排队控制、headless 回合中入队、`AskUserQuestion`），全部成立，细节见第 5 节；2.1.316 没有 `update_queued_message` 控制请求。首轮有 4 处与设计文档假设不一致、需实现时修正（第 3 节），补测另新增 10 条约束（第 5.5 节）。
 
 ---
 
@@ -26,7 +26,7 @@
 | 9 | plan 模式（补测） | 模型只读探索并把计划写到 `~/.claude/plans/<name>.md`（自动放行），随后调用 `ExitPlanMode`；CLI 发 `can_use_tool`（`tool_name: ExitPlanMode`，`input: {plan, planFilePath}`，`requires_user_interaction: true`，无 `permission_suggestions`）。**允许后 CLI 自动切回 `default` 模式**（`system/status` 广播 `permissionMode: "default"`），后续写操作按 `default` 再次询问；**拒绝（带 message）会把意见交给模型重新规划**，可再次发起 `ExitPlanMode` |
 | 10 | MCP / hook / skill（补测） | MCP：`--mcp-config` 加载的 server 在 `init.mcp_servers` 显示 `connected`，工具名为 `mcp__<server>__<tool>`（首次经 `ToolSearch` 加载 schema），调用前走 `can_use_tool` 询问（带 `mcp_server`、`server_policy_ask_only: true`、建议 `addRules`），调用成功返回结果；hook：项目 `.claude/settings.json` 的 `PreToolUse`/`PostToolUse` 正常触发，`--include-hook-events` 会输出 `system/hook_started` 与 `system/hook_response`（含 `hook_name`、`output`、`exit_code`、`outcome`）；skill：项目 `.claude/skills/spike-skill` 出现在 `init.skills` 与 `init.slash_commands`，`/spike-skill` 正常触发 |
 | 11 | `--include-partial-messages`（补测） | 追加 `stream_event` 包装事件：`message_start`、`content_block_start`、`content_block_delta`（`thinking_delta` / `text_delta`）、`content_block_stop`、`message_delta`、`message_stop`，即 Anthropic 原始流事件；delta 可拼出最终文本（`HELLO_PARTIAL_OK`），结束后仍会发完整 `assistant` 事件与 `result`；`message_start` 带 `ttft_ms`，各事件带 `api_message_id` |
-| 12 | `auto` / `dontAsk`（7.1 补测） | 均可用；`auto` 低风险动作直接放行、不发 `can_use_tool`；`dontAsk` 直接拒绝并发 `system/permission_denied(decision_reason_type:"mode")`；运行时 `set_permission_mode` 切换回显 `auto` / `dontAsk` 并广播 `system/status` |
+| 12 | `auto` / `dontAsk`（7.1 补测） | 协议均可用；`auto` 低风险动作直接放行、不发 `can_use_tool`；`dontAsk` 直接拒绝并发 `system/permission_denied(decision_reason_type:"mode")`；运行时 `set_permission_mode` 切换回显 `auto` / `dontAsk` 并广播 `system/status`；GUI 切换器只暴露 `auto`，不暴露 `dontAsk`（见 5.5 第 9 条） |
 | 13 | 回合中排队与中途吸收（7.1 补测） | 回合中写 stdin 会入 CLI 内部队列；带顶层 `uuid` 才发 `command_lifecycle`（queued/started/completed/cancelled）并可被 `still_queued` / 撤回定位；排队项在工具结束后吸收进当前回合（单 result、无独立回合） |
 | 14 | `interrupt` / `send_now` / `cancel_queued` / `cancel_async_message`（7.1 补测） | 全部可用；停止=`interrupt`（默认保留队列，回执 `still_queued`），立即发送=`send_now:true`+`message_uuid`，清空=`cancel_queued:true`（回执 `cancelled`），单条撤回=`cancel_async_message`；2.1.316 无 `update_queued_message` |
 | 15 | `AskUserQuestion`（7.1 补测） | headless 下走 `can_use_tool`（`requires_user_interaction:true`）；`updatedInput.answers` 以「问题文本 → 答案字符串」回传（多选用逗号分隔）；未回答时 tool_result 为 `The user did not answer the questions.` |
@@ -322,8 +322,8 @@ system/init → assistant[thinking] → assistant[tool_use:Glob] → user[tool_r
 ## 3. 与设计文档的差异 / 必须遵守的约束
 
 1. **权限询问必须带 `--permission-prompt-tool stdio`**：设计 5.7 假设 headless 会自然发权限请求事件，实测不加该 flag 会被静默拒绝。这是最容易踩的坑。
-2. **权限模式取值以 `manual` 为准**（回显 `default`）：设计里的「default」参数也可传，但建议 GUI 统一用 `manual` 作为展示名，内部按回显 `default` 归一化。另有 `auto` / `dontAsk` 两个 CLI 支持但设计未列的值，UI 是否暴露由产品决定。
-3. **运行时切 `bypassPermissions` 需启动即带 `--allow-dangerously-skip-permissions`**（否则 `bypass_not_launched`）。出于安全，建议 GUI 默认只在用户显式开启「允许跳过权限」时附带该启动参数；或者干脆要求切 bypass 时重启会话（与设计 5.4「切换生效时机由进程模型决定」兼容）。
+2. **权限模式取值以 `manual` 为准**（回显 `default`）：设计里的「default」参数也可传，但建议 GUI 统一用 `manual` 作为展示名，内部按回显 `default` 归一化。**GUI 暴露范围以 VS Code 插件模式面板为准（2026-12-25 确认）**：只暴露 Manual / Accept edits / Plan / Auto 四档；`dontAsk` / `bypassPermissions` 协议支持但不暴露（见 5.5 第 9 条）。
+3. **运行时切 `bypassPermissions` 需启动即带 `--allow-dangerously-skip-permissions`**（否则 `bypass_not_launched`）。因 GUI 不暴露 bypass 模式，正式启动参数不固定携带该 flag；需要 bypass 时由用户走 CLI 自身 / 原始终端。
 4. **`system/init` 每轮重发**：GUI 状态机不能把 init 当作会话开始；应按 session_id 判断，并用它刷新 model/permissionMode/可用命令。
 5. **「总是允许」规则不写 claude 配置的方案已实测可行**：把 `permission_suggestions` 仅作为建议展示（如「总是允许该命令」取自 `addRules` 的 ruleContent），应用自存规则；下次启动把应用自管规则通过 `--allowedTools` 注入（实测 `Bash(touch xxx)` 形式生效）；会话内可回传 `updatedPermissions`（destination `session`）或直接 `set_permission_mode` 达到同样效果。
 6. **模型列表**：本环境 `/v1/models` 404，必须实现回退链路（接口 → settings 映射 → 手输/别名）；运行时切换优先用 `set_model` 控制请求（有 resolved 模型名与明确错误码），`/model` 文本可作为备用。
@@ -354,7 +354,7 @@ system/init → assistant[thinking] → assistant[tool_use:Glob] → user[tool_r
 - 对应设计文档 7.1：`auto` / `dontAsk`、`interrupt` 运行时报文、headless 回合中入队、`AskUserQuestion`。
 - 方法同首轮：常驻 `claude.exe -p --input-format stream-json --output-format stream-json --verbose --model haiku --permission-prompt-tool stdio --allow-dangerously-skip-permissions ...`，逐行抓 stdout/stderr；原始抓包位于 `%TEMP%\cc-spike-71\out\*.jsonl`（临时目录，不入仓）。
 
-### 5.1 `auto` / `dontAsk` 权限模式
+### 5.1 `auto` / `dontAsk` 权限模式（协议行为；GUI 暴露范围见 5.5 第 9 条）
 
 **（1）启动即 `--permission-mode auto`**（投喂「用 Bash `touch auto_created.txt`」）：
 - `init.permissionMode = "auto"`；`tools` 含 `AskUserQuestion` 等。
@@ -471,3 +471,24 @@ system/init → assistant[thinking] → assistant[tool_use:Glob] → user[tool_r
 6. **`auto` 模式**：低风险动作直接放行、不走 `can_use_tool`；第三方网关（DeepSeek）下可用，会收到一条 `system/informational` 说明 auto 分类器计费新政策不适用但功能不受影响。
 7. **`dontAsk` 模式**：对需授权工具直接拒绝，发 `system/permission_denied`（`decision_reason_type:"mode"`），不发 `can_use_tool`；`result.is_error` 可能仍为 `false`，需结合 `permission_denials` 与 `permission_denied` 事件判断。
 8. **capabilities 无条件广播**（见 5.1）：至少 `interrupt_receipt_v1` / `interrupt_cancel_queued_v1` / `interrupt_send_now_v1` / `interrupt_requeue_taken_v1` / `msg_lifecycle_v1` / `request_marker_lists_v1` / `ask_user_question_unanswered_v1` 恒在；GUI 应按 capability 决定排队 / 停止 / 问答功能的可用性，并对老版本降级。
+9. **GUI 权限模式暴露范围（2026-12-25 修正）**：实测 VS Code Claude Code 插件（2.1.347）模式面板只列 Manual / Accept edits / Plan / Auto 四项（Shift+Tab 循环），原 CLI 默认交互切换同样是这四档；`dontAsk` / `bypassPermissions` 虽然 CLI 协议接受，但 GUI 不暴露这两档，启动参数也不再固定携带 `--allow-dangerously-skip-permissions`（需要 bypass 时由用户走 CLI 自身 / 原始终端）。
+10. **模型列表来源（2026-12-25 补测，见 5.6）**：headless 的 `system/init` 不含模型列表；发送 `control_request {subtype:"initialize"}` 的 success 响应包含 `models` 与 `unavailable_models`（每项含 `value` / `resolvedModel` / `displayName` / `description` 等），与 VS Code 插件读取的 `claudeConfig.models` 同源。GUI 应从 `initialize` 获取模型列表，不调 `/v1/models`、不读 settings env 映射、不提供手输模型名输入框。
+
+### 5.6 模型列表与 `initialize` 控制请求（2026-12-25 补测）
+
+- 目的：确认 GUI 获取模型列表的协议来源，使模型切换与 VS Code 插件一致，而非依赖 `/v1/models` 或读 `settings.json` env 映射。
+- 方法：常驻会话 `-p --input-format stream-json --output-format stream-json --verbose --model haiku --permission-prompt-tool stdio --permission-mode manual`；完成首轮 `result` 后发送：
+  `{"type":"control_request","request_id":"...","request":{"subtype":"initialize"}}`
+- 结果：返回 `control_response success`，`response` 含 `commands`、`agents`、`models`、`unavailable_models`、`account`、`current_permission_mode` 等字段（`system/init` 没有 `models`）。
+- 本机 2.1.316 实测 `models`（节选）：
+
+| value | resolvedModel | displayName | description |
+|---|---|---|---|
+| `default` | `deepseek-flash[1m]` | Default (recommended) | Use the default model (currently deepseek-flash[1m]) |
+| `opus` | `deepseek-flash[1m]` | deepseek-flash[1m] | Custom Opus model (1M context) |
+| `fable` | `deepseek-v4-pro[1m]` | deepseek-v4-pro[1m] | Custom Fable model |
+| `sonnet` | `deepseek-flash[1m]` | deepseek-flash[1m] | Custom Sonnet model (1M context) |
+| `haiku` | `deepseek-flash` | deepseek-flash | Custom Haiku model |
+
+- `unavailable_models` 本次为 `null`；若存在，VS Code 插件按置灰 + 锁显示。
+- VS Code 插件（2.1.347）的模型选择器即消费该 `models` / `unavailable_models` 列表：弹出列表每项显示 `displayName` + `description`，当前项打勾，不可用项置灰带锁；切换时以 `value` 调 `set_model`。GUI 按同样方式实现。
