@@ -1,13 +1,13 @@
 # Claude Code headless 协议 Spike 实测报告
 
-- 日期：2026-12-24
+- 日期：2026-12-24（首轮；同日补测设计 7.1 四项，见第 5 节）
 - 对应设计文档：[2026-12-24-claude-cli-gui-design.md](../plan/2026-12-24-claude-cli-gui-design.md) 第 7 节「Spike 验证结果」
 - 实测环境：Windows 11，claude CLI `2.1.316 (Claude Code)`，Node v24.15.0
 - 接入方式：`settings.json` 配置的 DeepSeek Anthropic 兼容网关（`ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic`，模型映射 `haiku→deepseek-flash`、`fable→deepseek-v4-pro[1m]`）
 - 实测方法：直接 `spawn` 安装目录下的 `claude.exe`，通过 stdin/stdout 跑 `-p --output-format stream-json --verbose`；交互场景再加 `--input-format stream-json`
 - 原始抓包与脚本：临时目录 `%TEMP%\cc-spike\out\*.stdout.jsonl`（不入仓，验证后已清理）
 
-> 结论先行：设计文档的「方案 C（无头结构化为主 + 原始终端逃生舱）」整体成立，第 7 节的 8 项全部实测通过；另补测了 plan 模式流程、MCP / hook / skill 透传与 `--include-partial-messages`，均通过。有 4 处与设计文档假设不一致、需要在实现时修正（见第 3 节「与设计文档的差异 / 必须遵守的约束」）。
+> 结论先行：设计文档的「方案 C（无头结构化为主 + 原始终端逃生舱）」整体成立，第 7 节的 8 项全部实测通过；另补测了 plan 模式流程、MCP / hook / skill 透传与 `--include-partial-messages`，均通过。同日完成设计 7.1 的四项补测（`auto` / `dontAsk`、`interrupt` 与排队控制、headless 回合中入队、`AskUserQuestion`），全部成立，细节见第 5 节；2.1.316 没有 `update_queued_message` 控制请求。首轮有 4 处与设计文档假设不一致、需实现时修正（第 3 节），补测另新增 8 条约束（第 5.5 节）。
 
 ---
 
@@ -26,6 +26,10 @@
 | 9 | plan 模式（补测） | 模型只读探索并把计划写到 `~/.claude/plans/<name>.md`（自动放行），随后调用 `ExitPlanMode`；CLI 发 `can_use_tool`（`tool_name: ExitPlanMode`，`input: {plan, planFilePath}`，`requires_user_interaction: true`，无 `permission_suggestions`）。**允许后 CLI 自动切回 `default` 模式**（`system/status` 广播 `permissionMode: "default"`），后续写操作按 `default` 再次询问；**拒绝（带 message）会把意见交给模型重新规划**，可再次发起 `ExitPlanMode` |
 | 10 | MCP / hook / skill（补测） | MCP：`--mcp-config` 加载的 server 在 `init.mcp_servers` 显示 `connected`，工具名为 `mcp__<server>__<tool>`（首次经 `ToolSearch` 加载 schema），调用前走 `can_use_tool` 询问（带 `mcp_server`、`server_policy_ask_only: true`、建议 `addRules`），调用成功返回结果；hook：项目 `.claude/settings.json` 的 `PreToolUse`/`PostToolUse` 正常触发，`--include-hook-events` 会输出 `system/hook_started` 与 `system/hook_response`（含 `hook_name`、`output`、`exit_code`、`outcome`）；skill：项目 `.claude/skills/spike-skill` 出现在 `init.skills` 与 `init.slash_commands`，`/spike-skill` 正常触发 |
 | 11 | `--include-partial-messages`（补测） | 追加 `stream_event` 包装事件：`message_start`、`content_block_start`、`content_block_delta`（`thinking_delta` / `text_delta`）、`content_block_stop`、`message_delta`、`message_stop`，即 Anthropic 原始流事件；delta 可拼出最终文本（`HELLO_PARTIAL_OK`），结束后仍会发完整 `assistant` 事件与 `result`；`message_start` 带 `ttft_ms`，各事件带 `api_message_id` |
+| 12 | `auto` / `dontAsk`（7.1 补测） | 均可用；`auto` 低风险动作直接放行、不发 `can_use_tool`；`dontAsk` 直接拒绝并发 `system/permission_denied(decision_reason_type:"mode")`；运行时 `set_permission_mode` 切换回显 `auto` / `dontAsk` 并广播 `system/status` |
+| 13 | 回合中排队与中途吸收（7.1 补测） | 回合中写 stdin 会入 CLI 内部队列；带顶层 `uuid` 才发 `command_lifecycle`（queued/started/completed/cancelled）并可被 `still_queued` / 撤回定位；排队项在工具结束后吸收进当前回合（单 result、无独立回合） |
+| 14 | `interrupt` / `send_now` / `cancel_queued` / `cancel_async_message`（7.1 补测） | 全部可用；停止=`interrupt`（默认保留队列，回执 `still_queued`），立即发送=`send_now:true`+`message_uuid`，清空=`cancel_queued:true`（回执 `cancelled`），单条撤回=`cancel_async_message`；2.1.316 无 `update_queued_message` |
+| 15 | `AskUserQuestion`（7.1 补测） | headless 下走 `can_use_tool`（`requires_user_interaction:true`）；`updatedInput.answers` 以「问题文本 → 答案字符串」回传（多选用逗号分隔）；未回答时 tool_result 为 `The user did not answer the questions.` |
 
 ---
 
@@ -82,7 +86,7 @@ system/init → system/thinking_tokens ×N → assistant[thinking] → assistant
 实现要点：
 - `assistant` 事件按 block 拆分推送，GUI 展示需按 `message.id` 合并同一条助手消息。
 - `system/init` 每轮重发，不是新会话；应用可把它当作「每轮状态快照」用于刷新 `model` / `permissionMode` / 可用命令，**不要**按 init 重建会话。
-- 可选 `--include-partial-messages`（help 说明）用于 token 级流式（本次未实测）。
+- 可选 `--include-partial-messages`（help 说明）用于 token 级流式（首轮未实测，2.8 补测已覆盖）。
 - 可选 `--replay-user-messages`：实测会把宿主输入原样回显为 `user` 事件（带 `isReplay: true`、`uuid`、`timestamp`），适合 GUI 做乐观渲染后的确认回执。
 
 ### 2.3 验证项 4：会话恢复
@@ -239,12 +243,12 @@ Usage: /model <name>. Available: sonnet, opus, haiku, fable, best, sonnet[1m], o
 | `/model` | 返回模型说明文本（合成 assistant + result，无 API 调用），见 2.6 |
 | `/compact` | 事件：`system/status(status=compacting)` → `system/status(compact_result=success)` → `system/init` → `system/compact_boundary`（含 `compact_metadata`：trigger=manual、pre_tokens、post_tokens、duration_ms 等）→ user 消息 → `result/success`（result 为空串） |
 | `/clear` | 事件：`conversation_reset` → `system/init` → `result/success`（result 为空串） |
-| `/permissions` | 合成 assistant 文本 `"/permissions isn't available in this environment."` + `result/success`（无 TUI，不可用 → 需 GUI 等价控件） |
+| `/permissions` | 合成 assistant 文本 `"/permissions isn't available in this environment."` + `result/success`（无 TUI，不可用 → GUI 提供等价入口：权限模式下拉 + 应用自管规则列表，规则仍由 CLI 的 `--allowedTools` 生效，不重造权限机制） |
 | `/context` | 合成 assistant 返回 Markdown 上下文用量表 + `result/success` |
 
 结论与实现建议：
 - 在常驻 stream-json 会话中，把用户输入原样作为 user 文本发送，CLI 会自行拦截系统/自定义 slash 命令；每条都会产出一个 `result` 事件用于收尾，GUI 可直接按「普通回合」等待结束，并根据事件类型做特殊渲染（`compact_boundary`、`conversation_reset`、`<synthetic>` assistant 文本）。
-- 自定义命令无需特殊处理即可透传；系统命令中 `/model`、`/compact`、`/clear`、`/context` 可用，`/permissions` 需 GUI 自研等价控件（与设计 5.9 第三类一致）。
+- 自定义命令无需特殊处理即可透传；系统命令中 `/model`、`/compact`、`/clear`、`/context` 可用，`/permissions` 在 headless 不可用，由 GUI 提供等价入口（权限模式下拉 + 应用自管规则列表，规则通过 CLI 的 `--allowedTools` 注入生效，不重造权限机制；与设计 5.9 第三类一致）。
 
 ### 2.8 补测：plan 模式、MCP / hook / skill、partial messages
 
@@ -335,9 +339,135 @@ system/init → assistant[thinking] → assistant[tool_use:Glob] → user[tool_r
 
 ## 4. 未覆盖 / 建议后续验证
 
-最新补测已覆盖：plan 模式完整流程、MCP / hook / skill 透传、`--include-partial-messages` 文本/thinking 流。仍剩余：
+已覆盖：首轮 11 项、plan 模式完整流程、MCP / hook / skill 透传、`--include-partial-messages` 文本/thinking 流；第 5 节的 7.1 补测（`auto`/`dontAsk`、`interrupt` 与排队、headless 回合中入队、`AskUserQuestion`）。仍剩余：
 
-- 权限提示中的 `updatedInput` 修改后是否被工具采用（本报告仅原样回传）未单独验证。
-- `--permission-prompts none`、`auto`、`dontAsk` 的完整行为差异未展开。
+- 权限提示中的 `updatedInput` 修改后是否被工具采用（AskUserQuestion 已确认 `updatedInput.answers` 生效；其他工具未单独验证）。
+- `--permission-prompts none` 的行为差异未展开。
 - `--include-partial-messages` 下 `tool_use` 的 `input_json_delta` 事件流未专项抓包。
 - plugin 的具体命令/agent 触发与子代理（Agent/Task 工具）的事件表现未专项测（plugin 列表已在 `init.plugins` 出现；skill/hook/MCP 已验证）。
+- `--replay-user-messages` 与排队 / `uuid` 组合的表现未专项抓包。
+
+---
+
+## 5. 需求收敛 7.1 补测（2026-12-24）
+
+- 对应设计文档 7.1：`auto` / `dontAsk`、`interrupt` 运行时报文、headless 回合中入队、`AskUserQuestion`。
+- 方法同首轮：常驻 `claude.exe -p --input-format stream-json --output-format stream-json --verbose --model haiku --permission-prompt-tool stdio --allow-dangerously-skip-permissions ...`，逐行抓 stdout/stderr；原始抓包位于 `%TEMP%\cc-spike-71\out\*.jsonl`（临时目录，不入仓）。
+
+### 5.1 `auto` / `dontAsk` 权限模式
+
+**（1）启动即 `--permission-mode auto`**（投喂「用 Bash `touch auto_created.txt`」）：
+- `init.permissionMode = "auto"`；`tools` 含 `AskUserQuestion` 等。
+- 模型调用 `Bash {"command":"touch auto_created.txt"}` 后**直接执行成功**，文件已创建；全程**没有** `control_request / can_use_tool`（低风险动作由 auto 内部评审直接放行）。
+- `result`：`subtype:"success"`、`is_error:false`、`permission_denials:[]`。
+- 期间收到一条 `system/informational`（DeepSeek 网关提示，auto 照常工作）：
+  > We're changing auto mode to no longer charge for classifier requests in Claude Code. However, this session isn't eligible because your requests go through api.deepseek.com, which isn't compatible with this update. Nothing breaks: auto mode keeps working, and its classifier requests are billed as before. To fix it and access the new version of auto mode, ask your gateway to implement: https://code.claude.com/docs/en/auto-mode-classifier-billing
+
+**（2）启动即 `--permission-mode dontAsk`**（同样投喂 `touch dontask_created.txt`）：
+- `init.permissionMode = "dontAsk"`。
+- 模型调用 `Bash` 与退而求其次的 `Write` 都被**自动拒绝**，各发一条 `system/permission_denied`：
+  `{tool_name:"Bash", tool_use_id, decision_reason_type:"mode", message:"Permission to use Bash has been denied because Claude Code is running in don't ask mode. ..."}`（`Write` 同理）；**没有** `can_use_tool`。
+- 对应 `tool_result.is_error = true`，content 为上述拒绝文案；文件未创建。
+- `result`：`subtype:"success"`、`is_error:false`，但 `permission_denials` 列出 `Bash` 与 `Write` → **GUI 不能只凭 `result.is_error` 判断失败**。
+
+**（3）运行时切换**（常驻会话，从 manual 依次切 auto → dontAsk → acceptEdits → manual）：
+- 每个 `control_request {subtype:"set_permission_mode", mode}` 均返回 `control_response success`，`response.mode` 依次为 `auto` / `dontAsk` / `acceptEdits` / `default`（`manual` 归一化为 `default`）。
+- 紧跟一条 `system/status {status:null, permissionMode:"auto"|"dontAsk"|"acceptEdits"|"default"}`；进程不重启，切换当下不重发 `system/init`（下轮才带新值）。
+
+**（4）`system/init.capabilities`**（2.1.316 启动必发，无条件拼接，无版本 gate；本次实测 14 项）：
+`["interrupt_receipt_v1","interrupt_cancel_queued_v1","interrupt_send_now_v1","interrupt_requeue_taken_v1","msg_lifecycle_v1","request_marker_lists_v1","ask_user_question_unanswered_v1","lifecycle_wakeup_source_v1","sdk_mcp_tools_list_changed","sdk_mcp_manifests","mcp_read_resource_v1","mcp_tool_ui_meta_v1","ui_surface_v1","mcp_call_result_not_for_model_v1"]`
+
+### 5.2 `interrupt` / `send_now` / `cancel_queued` / `cancel_async_message`
+
+前置：与 5.1 同一常驻进程形态；用 Bash `sleep 15/18` 制造长回合，在工具执行期间写第二条带顶层 `uuid` 的 user 消息（即排队）。
+
+**协议事实（实测 + 静态 schema 对齐）**
+- 输入 user 消息的 `uuid` 在**顶层**：`{"type":"user","uuid":"<uuid>","message":{"role":"user","content":"..."}}`。只有带 `uuid` 的消息才会出现在 `still_queued`、产生 `command_lifecycle`、可被 `cancel_async_message` 撤回；不带 `uuid` 的消息仍可入队 / 执行，但不发 `command_lifecycle`、不出现在 `still_queued`。
+- 排队消息产生 `command_lifecycle` 事件（`msg_lifecycle_v1`）：
+  `{"type":"command_lifecycle","command_uuid":"<uuid>","state":"queued|started|completed|cancelled|discarded|refused","uuid":"<事件id>","session_id":"..."}`。
+- `control_request {subtype:"interrupt"}` 字段（schema）：`reason?`、`cancel_queued?`、`send_now?`、`message_uuid?`（仅 `send_now:true` 时读）、`for_user_message_uuids?`（1~8 个，`cancel_queued` / `send_now` 时不读）、`worker_epoch?`。无 `interrupted_by`。
+- 成功回执 `control_response.response.response` 字段：`still_queued`（保留的 uuid 列表）、`cancelled?`（仅 `cancel_queued:true` 出现）、`put_back?`、`send_now?`（`stopped|delivering|nothing_waiting`）、`turn?`（`stopped|idle|spared`）。
+
+**实测 A：默认停止 `{subtype:"interrupt"}`（带一条 uuid 排队消息）**
+- 立即回执：`{"still_queued":["<U2>"]}`（未带 uuid 的旧测试中 `still_queued:[]`，但排队消息仍会执行）。
+- 停止效果：运行中的 Bash `task_notification.status = "stopped"`；`tool_result.is_error=true`，文案 `The user doesn't want to proceed with this tool use. The tool use was rejected ... STOP what you are doing and wait for the user to tell you how to proceed.`；随后一条 `user` 事件内容 `[Request interrupted by user for tool use]`。
+- 回合收尾：`result {subtype:"error_during_execution", is_error:true, result:"", stop_reason:"tool_use"}`。
+- 排队消息**保留并自动开新回合**：`command_lifecycle started` → 新一轮 `system/init` → assistant 正常回复 → `result {subtype:"success", ...}` → `command_lifecycle completed`。
+
+**实测 B：立即发送 `{subtype:"interrupt", send_now:true, message_uuid:U}`**
+- 回执：`{"still_queued":["<U>"], "send_now":"stopped"}`（schema 取值 `stopped|delivering|nothing_waiting`，本次实测为 `"stopped"`）。
+- 中断当前回合：`user` 事件 `[Request interrupted by user]`；`result error_during_execution / stop_reason:"tool_use"`。
+- 随后 `command_lifecycle started` → 新 `system/init` → 该条消息立即执行并返回 `result success` → `completed`（所请求的排队消息未等其他排队项）。
+
+**实测 C：清空队列 `{subtype:"interrupt", cancel_queued:true}`（队列中 U1、U2）**
+- 先为两条各发一条 `command_lifecycle cancelled`；
+- 回执：`{"still_queued":[], "cancelled":["<U1>","<U2>"]}`；
+- 当前回合被中断（task stopped、tool_result rejected、`result error_during_execution`）；两条排队消息不再执行（无后续 result / assistant 文本）。
+
+**实测 D：单条撤回 `{subtype:"cancel_async_message", message_uuid:U1}`**
+- 回执：`{"cancelled":true}`；仅 U1 收到 `command_lifecycle cancelled`，U2 保持排队。
+- 随后再发默认 `interrupt`：回执 `{"still_queued":["<U2>"]}`，当前回合中断，U2 开新回合执行完毕（`started → completed`，`result success`），U1 从未执行。
+- schema：`{subtype:"cancel_async_message", message_uuid:string}` → `{cancelled:boolean}`；`cancelled:false` 表示不在队列 / 已被取走 / 被拒绝。
+
+**实测 E：`update_queued_message`（编辑排队消息）在 2.1.316 不可用**
+- 发送 `{subtype:"update_queued_message", message_uuid:"..."}` 返回：
+  `{"subtype":"error", "request_id":"...", "error":"Unsupported control request subtype: update_queued_message"}`。
+- 二进制静态取证 2.1.316 也无该 subtype（仅 2.1.347 的 VS Code 扩展 SDK 客户端出现）。因此 2.1.316 下「编辑排队消息」= `cancel_async_message` 撤回（原文本回填输入框）后重新提交（新 uuid）；与 CLI TUI「↑ 取回编辑」一致。
+
+### 5.3 headless 回合中入队与中途吸收
+
+- 回合进行中（Bash `sleep` 执行期间）往 stdin 写一条 user 消息合法，CLI 内部入队，不报错。
+- **带 `uuid`（实测）**：入队即发 `command_lifecycle queued`；当前工具返回 `tool_result` 后，该消息被**吸收进当前回合**（mid-turn absorption）：`command_lifecycle started` → 模型继续产出 → 回复后 `command_lifecycle completed` → 同一回合只发**一个** `result`（`num_turns: 2`），没有第二个 result、也没有独立的 user 回显（未开 `--replay-user-messages`）。
+  - 本次实测该回合最终 `result.result` 只包含对折叠消息的回复（`FOLD_OK`）；GUI 按事件流展示，不假设回复会合并。
+  - stdout 中**未**观察到 `attachment` 帧（`queued_command` 附件只在内部 / transcript 侧，静态 schema 有该帧）。
+- **不带 `uuid`（实测）**：同样被吸收进当前回合且只发一个 `result`，但**没有** `command_lifecycle`，也不会出现在 `still_queued`；模型在同一条 assistant 文本里一起回答了原请求与排队消息（`SLOW_DONE_1\nQUEUED_OK_1`）。
+- `--replay-user-messages` 与排队 / `uuid` 的组合未测；`queue-operation` 只是 transcript 记录，不进 stdout。
+- 测试中附带观察到的新增事件（非 7.1 专项）：
+  - `system/task_started` / `system/task_notification`（Bash 异步任务生命周期，`status: completed|stopped`，`is_backgrounded`）；
+  - `system/background_tasks_changed`（模型以 `run_in_background:true` 运行时出现）；
+  - `system/informational`（见 5.1）。
+
+### 5.4 `AskUserQuestion`
+
+- 在 `--permission-mode default` + `--permission-prompt-tool stdio` 下，`AskUserQuestion` 在 `init.tools` 中且模型可直接调用（静态证据：headless 未配非 `none` 的 permission-prompt-tool 时该工具对模型不可用）。
+- 询问走 `control_request {subtype:"can_use_tool"}`：
+
+```json
+{
+  "subtype": "can_use_tool",
+  "tool_name": "AskUserQuestion",
+  "display_name": "AskUserQuestion",
+  "input": {
+    "questions": [
+      {
+        "question": "你更喜欢方案 A 还是方案 B？",
+        "header": "方案选择",
+        "options": [
+          { "label": "方案 A", "description": "选择方案 A" },
+          { "label": "方案 B", "description": "选择方案 B" }
+        ],
+        "multiSelect": false
+      }
+    ]
+  },
+  "tool_use_id": "call_00_...",
+  "requires_user_interaction": true
+}
+```
+
+  （无 `permission_suggestions`；`requires_user_interaction:true` 表示这张卡就是交互面，不应只给一键允许 / 拒绝。）
+- 回传答案：`control_response` 允许，`updatedInput = {...原 input, answers: { "<question 文本>": "<答案字符串>", ... }}`。
+  - 实测单选：`answers: {"你更喜欢方案 A 还是方案 B？": "方案 A"}` → `tool_result` 文本 `Your questions have been answered: "你更喜欢方案 A 还是方案 B？"="方案 A". You can now continue with these answers in mind.`；模型据此回复 `你选了：方案 A`。
+  - 实测多题 + 多选：`answers: {"你喜欢哪种水果？": "苹果", "你喜欢哪些饮料？": "咖啡, 茶"}` → `tool_result` 文本 `Your questions have been answered: "你喜欢哪种水果？"="苹果", "你喜欢哪些饮料？"="咖啡, 茶". ...`；多选答案用**逗号分隔字符串**（schema 原文：multi-select answers are comma-separated）。
+- 未回答：若仍 `allow` 但 `updatedInput` 原样回传（无 `answers`），`tool_result.content` 为 `The user did not answer the questions.`（`is_error` 未置 true），模型据此告知用户未作答。GUI 不应让这种情况发生：要么答完回传 `answers`，要么 `deny`。
+
+### 5.5 与设计文档 / 首轮报告的差异与必须遵守的约束（新增）
+
+1. **user 消息必须带顶层 `uuid`**：否则无 `command_lifecycle`、不出现在 `still_queued`、无法被 `cancel_async_message` 撤回（消息仍会执行）。GUI 每条用户消息统一生成并附带 UUID。
+2. **排队状态以 `command_lifecycle` 为准**：`queued → started → completed` 可能在同一回合内全部发生（中途吸收），也可能跨回合；`cancelled` 表示被撤回 / 清空。GUI 用它驱动排队区展示与对账，不能假设「排队消息一定有独立 result」。
+3. **2.1.316 没有 `update_queued_message`**；编辑排队项 = `cancel_async_message` 撤回 + 回填输入框重发；撤回单条 = `cancel_async_message`；清空 = `interrupt{cancel_queued:true}`；立即发送 = `interrupt{send_now:true,message_uuid}`；停止 = `interrupt`。
+4. **停止会保留队列（带 uuid 的可追踪）**：`interrupt` 回执 `still_queued` 列出保留项，当前回合以 `result error_during_execution`（`is_error:true`）收尾并自动开新回合执行保留项；`cancel_queued:true` 则取消并列出 `cancelled`。
+5. **`AskUserQuestion` 必须用 `updatedInput.answers` 回传**（问题文本 → 答案字符串，多选逗号分隔）；否则模型只得到 `The user did not answer the questions.`。
+6. **`auto` 模式**：低风险动作直接放行、不走 `can_use_tool`；第三方网关（DeepSeek）下可用，会收到一条 `system/informational` 说明 auto 分类器计费新政策不适用但功能不受影响。
+7. **`dontAsk` 模式**：对需授权工具直接拒绝，发 `system/permission_denied`（`decision_reason_type:"mode"`），不发 `can_use_tool`；`result.is_error` 可能仍为 `false`，需结合 `permission_denials` 与 `permission_denied` 事件判断。
+8. **capabilities 无条件广播**（见 5.1）：至少 `interrupt_receipt_v1` / `interrupt_cancel_queued_v1` / `interrupt_send_now_v1` / `interrupt_requeue_taken_v1` / `msg_lifecycle_v1` / `request_marker_lists_v1` / `ask_user_question_unanswered_v1` 恒在；GUI 应按 capability 决定排队 / 停止 / 问答功能的可用性，并对老版本降级。
